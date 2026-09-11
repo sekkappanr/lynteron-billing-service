@@ -6,7 +6,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from lynteronlib.auth import require_roles
+from lynteronlib.auth import require_roles, require_school_access
+from lynteronlib.auth.access_control import ensure_student_access
 from ..schemas import (
     FeeTypeResponse,
     CreateFeeTypeRequest,
@@ -42,6 +43,7 @@ async def get_billing_summary(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         return await service.get_summary(school_id)
@@ -56,6 +58,7 @@ async def list_fee_types(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         fee_types = await service.list_fee_types(school_id)
@@ -72,6 +75,7 @@ async def create_fee_type(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         fee_type = await service.create_fee_type(school_id, request, current_user.user_id)
@@ -91,6 +95,7 @@ async def update_fee_type(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         fee_type = await service.update_fee_type(fee_type_id, school_id, request)
@@ -112,6 +117,7 @@ async def deactivate_fee_type(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         await service.deactivate_fee_type(fee_type_id, school_id)
@@ -131,6 +137,7 @@ async def list_discounts(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         discounts = await service.list_discounts(school_id)
@@ -147,6 +154,7 @@ async def create_discount(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         discount = await service.create_discount(school_id, request, current_user.user_id)
@@ -165,6 +173,7 @@ async def assign_fee(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         ledger_entries = await service.assign_fee(school_id, request, current_user.user_id)
@@ -189,6 +198,7 @@ async def list_ledger(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         entries, total = await service.list_ledger(school_id, status_filter, student_id, page, page_size)
@@ -211,6 +221,7 @@ async def update_ledger(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         ledger = await service.update_ledger(ledger_id, school_id, request)
@@ -232,10 +243,24 @@ async def get_student_ledger(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER", "TEACHER", "STUDENT")),
 ):
+    require_school_access(current_user, school_id)
+    # DEF-7 / DEC-27: per-student ownership check, matching every other
+    # STUDENT-reachable endpoint. A STUDENT may only read their own ledger; a
+    # TEACHER only for a student in a class they are assigned to; ADMIN is
+    # school-scoped; OWNER unrestricted. PARENT is not on this route.
+    context = await ensure_student_access(
+        session, current_user, student_id, allow_parent=False
+    )
+    if context is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Student not found"
+        )
     service = BillingService(session)
     try:
         entries, _ = await service.list_ledger(school_id, student_id=student_id, page=1, page_size=100)
         return [_ledger_response(e) for e in entries]
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Failed to get student ledger: %s", exc)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to get student ledger")
@@ -247,6 +272,7 @@ async def get_student_fee_summary(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         summaries = await service.get_student_fee_summary(school_id)
@@ -265,6 +291,7 @@ async def record_payment(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         payment = await service.record_payment(school_id, request, current_user.user_id)
@@ -287,6 +314,7 @@ async def list_payments(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
+    require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
         payments, total = await service.list_payments(school_id, page, page_size)
