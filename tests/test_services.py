@@ -10,6 +10,8 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import inspect
+from sqlalchemy.exc import IntegrityError
 
 from app.models import FeeType, Discount, FeeLedger, Payment
 from app.schemas import (
@@ -34,6 +36,12 @@ def _scalars_result(items):
 def _scalar_result(value):
     result = MagicMock()
     result.scalar.return_value = value
+    return result
+
+
+def _first_result(value):
+    result = MagicMock()
+    result.scalars.return_value.first.return_value = value
     return result
 
 
@@ -211,6 +219,20 @@ class TestAssignFeeCalculation:
         assert entries[0].discount_amount == Decimal("15.00")
         assert entries[0].net_amount == Decimal("85.00")
 
+    async def test_assign_fee_populates_fee_type_relationship(self, mock_session):
+        """DEF-36: every new entry must carry the already-loaded fee type in
+        memory. Without it the router's `entry.fee_type.name` access emits a
+        lazy-load outside the greenlet context and the request 500s."""
+        fee_type = FeeType(id=1, school_id=1, name="Tuition", amount=Decimal("100.00"), currency="AUD", frequency="ONE_TIME")
+        mock_session.get.return_value = fee_type
+        service = BillingService(mock_session)
+        data = AssignFeeRequest(fee_type_id=1, student_ids=[100, 101], due_date=date(2026, 12, 1))
+
+        entries = await service.assign_fee(school_id=1, data=data, user_id=7)
+
+        assert [e.fee_type for e in entries] == [fee_type, fee_type]
+        assert all("fee_type" in inspect(e).dict for e in entries)
+
 
 # ---------------------------------------------------------------------------
 # Ledger
@@ -286,9 +308,10 @@ class TestPaymentLogic:
         service = BillingService(mock_session)
         data = RecordPaymentRequest(fee_ledger_id=1, amount_paid=Decimal("40.00"))
 
-        payment = await service.record_payment(school_id=1, data=data, user_id=7)
+        payment, created = await service.record_payment(school_id=1, data=data, user_id=7)
 
         assert isinstance(payment, Payment)
+        assert created is True
         assert ledger.amount_paid == Decimal("40.00")
         assert ledger.status == "PARTIAL"
 
@@ -307,6 +330,105 @@ class TestPaymentLogic:
 
         assert ledger.amount_paid == Decimal("100.00")
         assert ledger.status == "PAID"
+
+    async def test_record_payment_replay_returns_original_without_reapplying(self, mock_session):
+        """DEF-18: a retry carrying the same payment_reference must return the
+        original payment and leave the ledger untouched."""
+        ledger = FeeLedger(
+            id=1, school_id=1, student_id=100, fee_type_id=1,
+            original_amount=Decimal("100"), net_amount=Decimal("100"), amount_paid=Decimal("40"),
+            due_date=date(2026, 12, 1), status="PARTIAL",
+        )
+        original = Payment(
+            id=9, school_id=1, fee_ledger_id=1, amount_paid=Decimal("40.00"),
+            payment_method="CASH", payment_reference="RCPT-001", idempotency_key="RCPT-001",
+        )
+        mock_session.get.return_value = ledger
+        mock_session.execute.return_value = _first_result(original)
+        service = BillingService(mock_session)
+        data = RecordPaymentRequest(
+            fee_ledger_id=1, amount_paid=Decimal("40.00"), payment_reference="RCPT-001"
+        )
+
+        payment, created = await service.record_payment(school_id=1, data=data, user_id=7)
+
+        assert payment is original
+        assert created is False
+        assert ledger.amount_paid == Decimal("40")
+        assert ledger.status == "PARTIAL"
+        mock_session.add.assert_not_called()
+
+    async def test_record_payment_explicit_idempotency_key_is_stored(self, mock_session):
+        """DEF-18: an explicit key wins over payment_reference and is persisted
+        so the partial unique index can catch a concurrent duplicate."""
+        ledger = FeeLedger(
+            id=1, school_id=1, student_id=100, fee_type_id=1,
+            original_amount=Decimal("100"), net_amount=Decimal("100"), amount_paid=Decimal("0"),
+            due_date=date(2026, 12, 1), status="PENDING",
+        )
+        mock_session.get.return_value = ledger
+        mock_session.execute.return_value = _first_result(None)
+        service = BillingService(mock_session)
+        data = RecordPaymentRequest(
+            fee_ledger_id=1, amount_paid=Decimal("25.00"),
+            payment_reference="RCPT-002", idempotency_key="form-submit-abc",
+        )
+
+        payment, created = await service.record_payment(school_id=1, data=data, user_id=7)
+
+        assert created is True
+        assert payment.idempotency_key == "form-submit-abc"
+        assert payment.payment_reference == "RCPT-002"
+        assert ledger.amount_paid == Decimal("25.00")
+
+    async def test_record_payment_concurrent_duplicate_returns_existing(self, mock_session):
+        """DEF-18: losing the race on uq_pay_idempotency must resolve to the
+        winning payment, not a 500 and not a double-applied ledger."""
+        ledger = FeeLedger(
+            id=1, school_id=1, student_id=100, fee_type_id=1,
+            original_amount=Decimal("100"), net_amount=Decimal("100"), amount_paid=Decimal("50"),
+            due_date=date(2026, 12, 1), status="PARTIAL",
+        )
+        winner = Payment(
+            id=11, school_id=1, fee_ledger_id=1, amount_paid=Decimal("50.00"),
+            payment_method="CASH", idempotency_key="dbl-click",
+        )
+        mock_session.get.return_value = ledger
+        # 1st lookup (pre-check) finds nothing; the INSERT loses the race; the
+        # 2nd lookup finds the payment the winning request committed.
+        mock_session.execute.side_effect = [_first_result(None), _first_result(winner)]
+        mock_session.flush.side_effect = [
+            IntegrityError("INSERT", {}, Exception("duplicate key")),
+            None,
+        ]
+        service = BillingService(mock_session)
+        data = RecordPaymentRequest(
+            fee_ledger_id=1, amount_paid=Decimal("50.00"), idempotency_key="dbl-click"
+        )
+
+        payment, created = await service.record_payment(school_id=1, data=data, user_id=7)
+
+        assert payment is winner
+        assert created is False
+        assert ledger.amount_paid == Decimal("50")
+
+    async def test_record_payment_without_key_is_not_deduplicated(self, mock_session):
+        """A payment with neither key nor reference keeps today's behaviour —
+        two genuine cash instalments must both be recorded."""
+        ledger = FeeLedger(
+            id=1, school_id=1, student_id=100, fee_type_id=1,
+            original_amount=Decimal("100"), net_amount=Decimal("100"), amount_paid=Decimal("0"),
+            due_date=date(2026, 12, 1), status="PENDING",
+        )
+        mock_session.get.return_value = ledger
+        service = BillingService(mock_session)
+        data = RecordPaymentRequest(fee_ledger_id=1, amount_paid=Decimal("30.00"))
+
+        payment, created = await service.record_payment(school_id=1, data=data, user_id=7)
+
+        assert created is True
+        assert payment.idempotency_key is None
+        mock_session.execute.assert_not_awaited()
 
     async def test_list_payments_happy_path(self, mock_session):
         payments = [Payment(id=1, school_id=1, fee_ledger_id=1, amount_paid=Decimal("10"), payment_method="CASH")]

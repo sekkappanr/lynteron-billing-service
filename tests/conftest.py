@@ -161,6 +161,9 @@ def mock_session():
     session.refresh = AsyncMock()
     session.add = MagicMock()
     session.get = AsyncMock()
+    # DEF-18: record_payment wraps its INSERT in a SAVEPOINT. AsyncSession
+    # returns an async-context-manager synchronously, so the mock must too.
+    session.begin_nested = MagicMock(return_value=MagicMock())
     return session
 
 

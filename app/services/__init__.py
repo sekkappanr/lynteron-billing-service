@@ -7,6 +7,7 @@ from typing import Optional
 
 import httpx
 from sqlalchemy import select, func, update, and_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -216,6 +217,11 @@ class BillingService:
                 notes=data.notes,
                 assigned_by_user_id=user_id,
             )
+            # DEF-36: populate the many-to-one in memory from the fee type we
+            # already hold. Without it the response serializer's synchronous
+            # `entry.fee_type` access emits a lazy-load SELECT outside the
+            # async greenlet context and the whole request 500s.
+            entry.fee_type = fee_type
             self.session.add(entry)
             entries.append(entry)
 
@@ -277,11 +283,44 @@ class BillingService:
         await self.session.flush()
         return ledger
 
-    async def record_payment(self, school_id: int, data: RecordPaymentRequest, user_id: int) -> Payment:
-        """Record a payment against a fee ledger entry."""
+    async def _find_payment_by_idempotency_key(
+        self, school_id: int, fee_ledger_id: int, idempotency_key: str
+    ) -> Optional[Payment]:
+        """Return an already-recorded payment carrying this idempotency key."""
+        result = await self.session.execute(
+            select(Payment)
+            .where(
+                and_(
+                    Payment.school_id == school_id,
+                    Payment.fee_ledger_id == fee_ledger_id,
+                    Payment.idempotency_key == idempotency_key,
+                )
+            )
+            .limit(1)
+        )
+        return result.scalars().first()
+
+    async def record_payment(
+        self, school_id: int, data: RecordPaymentRequest, user_id: int
+    ) -> tuple[Payment, bool]:
+        """Record a payment against a fee ledger entry.
+
+        Returns ``(payment, created)``. DEF-18: a repeat of the same request —
+        same idempotency key (or, absent one, the same payment_reference) for
+        the same ledger entry — returns the original payment and does not
+        re-apply it to the ledger.
+        """
         ledger = await self.session.get(FeeLedger, data.fee_ledger_id)
         if not ledger or ledger.school_id != school_id:
             raise ValueError("Ledger entry not found")
+
+        idempotency_key = data.idempotency_key or data.payment_reference
+        if idempotency_key:
+            existing = await self._find_payment_by_idempotency_key(
+                school_id, data.fee_ledger_id, idempotency_key
+            )
+            if existing is not None:
+                return existing, False
 
         # Create payment
         payment = Payment(
@@ -290,11 +329,29 @@ class BillingService:
             amount_paid=data.amount_paid,
             payment_method=data.payment_method,
             payment_reference=data.payment_reference,
+            idempotency_key=idempotency_key,
             notes=data.notes,
             recorded_by_user_id=user_id,
         )
-        self.session.add(payment)
-        await self.session.flush()
+        try:
+            # Savepoint so that losing the race on uq_pay_idempotency leaves the
+            # surrounding transaction usable instead of aborting the request.
+            async with self.session.begin_nested():
+                self.session.add(payment)
+                await self.session.flush()
+        except IntegrityError:
+            if not idempotency_key:
+                raise
+            existing = await self._find_payment_by_idempotency_key(
+                school_id, data.fee_ledger_id, idempotency_key
+            )
+            if existing is None:
+                raise
+            logger.info(
+                "Duplicate payment suppressed for ledger %s (idempotency key already recorded)",
+                data.fee_ledger_id,
+            )
+            return existing, False
 
         # Update ledger amount_paid
         ledger.amount_paid += data.amount_paid
@@ -306,7 +363,7 @@ class BillingService:
             ledger.status = "PARTIAL"
 
         await self.session.flush()
-        return payment
+        return payment, True
 
     async def list_payments(
         self,

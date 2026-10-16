@@ -307,13 +307,48 @@ class TestStudentFeeSummary:
 # ---------------------------------------------------------------------------
 class TestPayments:
     async def test_record_payment_201(self, client):
-        with patch.object(BillingService, "record_payment", new=AsyncMock(return_value=make_payment())):
+        with patch.object(
+            BillingService, "record_payment", new=AsyncMock(return_value=(make_payment(), True))
+        ):
             resp = await client.post(
                 "/payments/1",
                 json={"fee_ledger_id": 1, "amount_paid": "50.00", "payment_method": "CASH"},
             )
         assert resp.status_code == 201
         assert resp.json()["amount_paid"] == "50.00"
+
+    async def test_record_payment_replay_returns_200_and_original(self, client):
+        """DEF-18: an idempotent replay is a 200 carrying the original payment,
+        not a 201 for a second one."""
+        original = make_payment(id=9, public_id=uuid.uuid4())
+        with patch.object(
+            BillingService, "record_payment", new=AsyncMock(return_value=(original, False))
+        ):
+            resp = await client.post(
+                "/payments/1",
+                json={
+                    "fee_ledger_id": 1,
+                    "amount_paid": "50.00",
+                    "payment_reference": "RCPT-001",
+                },
+            )
+        assert resp.status_code == 200
+        assert resp.json()["public_id"] == str(original.public_id)
+
+    async def test_record_payment_accepts_idempotency_key(self, client):
+        """The route must pass an explicit key through to the service."""
+        record = AsyncMock(return_value=(make_payment(), True))
+        with patch.object(BillingService, "record_payment", new=record):
+            resp = await client.post(
+                "/payments/1",
+                json={
+                    "fee_ledger_id": 1,
+                    "amount_paid": "50.00",
+                    "idempotency_key": "form-submit-abc",
+                },
+            )
+        assert resp.status_code == 201
+        assert record.await_args.args[1].idempotency_key == "form-submit-abc"
 
     async def test_record_payment_404_when_ledger_not_found(self, client):
         with patch.object(

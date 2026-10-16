@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger, Boolean, Date, DateTime, ForeignKey,
-    Index, Numeric, String, Text, UniqueConstraint, func,
+    Index, Numeric, String, Text, UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -116,6 +116,9 @@ class Payment(Base):
     payment_method: Mapped[str] = mapped_column(String(30), nullable=False, default="CASH")
     # CASH | BANK_TRANSFER | CHEQUE | ONLINE
     payment_reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # DEF-18: de-duplication key for a retried/double-submitted request.
+    # Defaults to payment_reference when the caller does not send one.
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
     paid_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     recorded_by_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -130,4 +133,14 @@ class Payment(Base):
     __table_args__ = (
         Index("ix_pay_school_ledger", "school_id", "fee_ledger_id"),
         Index("ix_pay_school_date", "school_id", "paid_at"),
+        # DEF-18: one payment per idempotency key per ledger entry. Partial so
+        # that the pre-existing rows (and callers that send no key) are unaffected.
+        Index(
+            "uq_pay_idempotency",
+            "school_id",
+            "fee_ledger_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
