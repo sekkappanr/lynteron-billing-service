@@ -3,7 +3,7 @@
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lynteronlib.auth import require_roles, require_school_access
@@ -288,14 +288,18 @@ async def get_student_fee_summary(
 async def record_payment(
     school_id: int,
     request: RecordPaymentRequest,
+    response: Response,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(require_roles("ADMIN", "OWNER")),
 ):
     require_school_access(current_user, school_id)
     service = BillingService(session)
     try:
-        payment = await service.record_payment(school_id, request, current_user.user_id)
+        payment, created = await service.record_payment(school_id, request, current_user.user_id)
         await session.commit()
+        if not created:
+            # DEF-18: idempotent replay — the original payment, not a new one.
+            response.status_code = status.HTTP_200_OK
         return PaymentResponse.model_validate(payment)
     except ValueError as exc:
         await session.rollback()

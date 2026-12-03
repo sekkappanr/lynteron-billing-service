@@ -1,6 +1,6 @@
 """Pydantic v2 request/response schemas for Billing Service."""
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from decimal import Decimal
 from datetime import datetime, date
 import uuid
@@ -136,6 +136,9 @@ class RecordPaymentRequest(BaseModel):
     payment_method: str = "CASH"  # CASH | BANK_TRANSFER | CHEQUE | ONLINE
     payment_reference: Optional[str] = None
     notes: Optional[str] = None
+    # DEF-18: de-duplicates a retried/double-submitted request against the same
+    # ledger entry. Falls back to payment_reference when not supplied.
+    idempotency_key: Optional[str] = Field(default=None, max_length=100)
 
 
 class BillingSummaryResponse(BaseModel):
