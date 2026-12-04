@@ -40,3 +40,7 @@ asyncio_mode = "auto"
 [tool.ruff]
 target-version = "py312"
 line-length = 120
+
+[tool.ruff.lint]
+# Errors only (pyflakes, syntax, import/statement errors) — the rules this code was written for.
+select = ["E4", "E7", "E9", "F"]

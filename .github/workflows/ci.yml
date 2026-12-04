@@ -1,0 +1,28 @@
+name: CI
+on:
+  push: {branches: [main]}
+  pull_request: {branches: [main]}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    # Test inside the same base image the service image is built FROM: Python 3.12,
+    # lynteronlib and one pinned version of every dependency (lynteron-shared-lib
+    # docker/requirements.lock). CI then uses exactly what production runs, instead
+    # of whatever versions PyPI has today. This repository needs read access to the
+    # lynteron-python-base package, the same one-time setting the Image workflow uses.
+    container:
+      image: ghcr.io/sekkappanr/lynteron-python-base:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      # PIP_CONSTRAINT in the image keeps every locked package at its pinned version;
+      # only the test tools (pytest, ruff…) that production doesn't need are added.
+      - name: Install the service and its test tools
+        run: pip install --root-user-action=ignore -e ".[dev]"
+      - run: ruff check app/
+      - run: pytest tests/ -v

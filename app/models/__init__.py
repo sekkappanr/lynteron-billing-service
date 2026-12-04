@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger, Boolean, Date, DateTime, ForeignKey,
-    Index, Numeric, String, Text, UniqueConstraint, func, text,
+    Index, Numeric, String, Text, func, text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
