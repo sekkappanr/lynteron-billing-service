@@ -1,0 +1,56 @@
+name: Image
+
+# Builds this service's image and publishes it as
+#   ghcr.io/sekkappanr/<this repository>:latest  (and :sha-<commit>)
+# whenever main changes. deploy.sh in lynteron-edu-platform pulls these images,
+# so the deploy machine never builds. See
+# lynteron-edu-platform/docs/deploy/BUILD_AND_RELEASE.md.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # Also lets the build read the shared base image. This repository needs
+      # read access to the lynteron-python-base package (one-time setting).
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-contexts: base=docker-image://ghcr.io/sekkappanr/lynteron-python-base:latest
+          # amd64 also runs on Apple Silicon through Docker Desktop's emulation.
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/sekkappanr/${{ github.event.repository.name }}:latest
+            ghcr.io/sekkappanr/${{ github.event.repository.name }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # Keep the registry small: the 10 newest versions stay, older ones go.
+      - uses: actions/delete-package-versions@v5
+        continue-on-error: true  # housekeeping only; the image is already pushed
+        with:
+          package-name: ${{ github.event.repository.name }}
+          package-type: container
+          min-versions-to-keep: 10
