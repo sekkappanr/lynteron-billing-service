@@ -1,0 +1,14 @@
+# Only app code, migrations and pyproject.toml go into the image.
+.git
+.github
+.venv
+venv
+.env
+.env.*
+tests
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+.mypy_cache
+*.egg-info

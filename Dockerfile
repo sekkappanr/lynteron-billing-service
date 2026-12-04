@@ -1,15 +1,17 @@
-FROM python:3.12-slim AS base
+# syntax=docker/dockerfile:1.7
+#
+# Starts from the shared Python base image, which already holds Python 3.12,
+# lynteronlib and a pinned version of every package the services use (see
+# lynteron-shared-lib/docker/base.Dockerfile). This file only adds the service.
+# The base comes in as the "base" build context:
+#   docker compose build <service>          (lynteron-edu-platform; supplies it)
+#   docker build --build-context base=docker-image://ghcr.io/sekkappanr/lynteron-python-base:latest .
+FROM base
 WORKDIR /app
 
-# Shared library is provided as a named build context ("shared-lib") because it
-# lives in its own nested git repository; BuildKit excludes nested-repo paths
-# from a directory build context, so it cannot be COPYed from the main context.
-COPY --from=shared-lib src/ /tmp/shared-lib/src/
-COPY --from=shared-lib pyproject.toml /tmp/shared-lib/
-RUN pip install --no-cache-dir "/tmp/shared-lib[events]" && rm -rf /tmp/shared-lib
-
 COPY pyproject.toml .
-RUN pip install --no-cache-dir .
+# Usually a no-op: everything it needs is already in the base image.
+RUN --mount=type=cache,target=/root/.cache/pip pip install .
 
 COPY app /app/app
 COPY alembic.ini /app/alembic.ini
